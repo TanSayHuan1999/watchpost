@@ -40,7 +40,10 @@ func TestCheckerAgainstFlappingTarget(t *testing.T) {
 	if _, err := pool.Exec(ctx, migrations.InitSQL); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `TRUNCATE events, checks, targets RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, migrations.Stage2SQL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `TRUNCATE events, checks, cert_checks, freshness_checks, targets RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -118,14 +121,14 @@ func TestCheckerAgainstFlappingTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	// LatestEvents is newest-first; reverse to compare chronologically.
-	var got [][2]monitor.State
+	var got [][2]string
 	for i := len(events) - 1; i >= 0; i-- {
-		got = append(got, [2]monitor.State{events[i].FromState, events[i].ToState})
+		got = append(got, [2]string{events[i].FromState, events[i].ToState})
 	}
-	want := [][2]monitor.State{
-		{monitor.StateUnknown, monitor.StateUp},
-		{monitor.StateUp, monitor.StateDown},
-		{monitor.StateDown, monitor.StateUp},
+	want := [][2]string{
+		{string(monitor.StateUnknown), string(monitor.StateUp)},
+		{string(monitor.StateUp), string(monitor.StateDown)},
+		{string(monitor.StateDown), string(monitor.StateUp)},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("events = %v, want %v", got, want)

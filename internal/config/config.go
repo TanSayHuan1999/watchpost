@@ -4,14 +4,19 @@ package config
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
 
-// TargetSeed is one target from the TARGETS env var: a name and the
-// health URL to poll.
+// TargetSeed is one target from the TARGETS env var: a name, the
+// health URL to poll, and — since stage 2 — the optional freshness
+// declaration (FreshURL + FreshMaxAgeSeconds; both zero when the
+// target declares no freshness check).
 type TargetSeed struct {
-	Name      string
-	HealthURL string
+	Name               string
+	HealthURL          string
+	FreshURL           string
+	FreshMaxAgeSeconds int
 }
 
 // Config is everything watchpost needs from the environment.
@@ -45,8 +50,13 @@ func Load() (*Config, error) {
 	return c, nil
 }
 
-// ParseTargets parses the TARGETS format: comma-separated name|healthURL
-// pairs. An empty string yields no targets (the registry can also be
+// ParseTargets parses the TARGETS format: comma-separated entries of
+// name|healthURL, each optionally followed by |fresh=<url> and
+// |max_age=<seconds> suffix fields (stage 2). Stage-1 two-field
+// entries stay valid. A fresh URL without max_age is fine here — the
+// caller applies the default threshold; max_age without fresh is a
+// configuration error (a threshold for a check that does not exist).
+// An empty string yields no targets (the registry can also be
 // populated by earlier boots; watchpost just watches nothing new).
 func ParseTargets(s string) ([]TargetSeed, error) {
 	var out []TargetSeed
@@ -56,21 +66,69 @@ func ParseTargets(s string) ([]TargetSeed, error) {
 		if part == "" {
 			continue
 		}
-		name, url, ok := strings.Cut(part, "|")
-		name, url = strings.TrimSpace(name), strings.TrimSpace(url)
-		if !ok || name == "" || url == "" {
-			return nil, fmt.Errorf("TARGETS entry %q: want name|healthURL", part)
+		seed, err := parseTarget(part)
+		if err != nil {
+			return nil, err
 		}
-		if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
-			return nil, fmt.Errorf("TARGETS entry %q: health URL must start with http:// or https://", part)
+		if seen[seed.Name] {
+			return nil, fmt.Errorf("TARGETS entry %q: duplicate target name %q", part, seed.Name)
 		}
-		if seen[name] {
-			return nil, fmt.Errorf("TARGETS entry %q: duplicate target name %q", part, name)
-		}
-		seen[name] = true
-		out = append(out, TargetSeed{Name: name, HealthURL: url})
+		seen[seed.Name] = true
+		out = append(out, seed)
 	}
 	return out, nil
+}
+
+func parseTarget(part string) (TargetSeed, error) {
+	fields := strings.Split(part, "|")
+	if len(fields) < 2 {
+		return TargetSeed{}, fmt.Errorf("TARGETS entry %q: want name|healthURL", part)
+	}
+	seed := TargetSeed{
+		Name:      strings.TrimSpace(fields[0]),
+		HealthURL: strings.TrimSpace(fields[1]),
+	}
+	if seed.Name == "" || seed.HealthURL == "" {
+		return TargetSeed{}, fmt.Errorf("TARGETS entry %q: want name|healthURL", part)
+	}
+	if !isHTTPURL(seed.HealthURL) {
+		return TargetSeed{}, fmt.Errorf("TARGETS entry %q: health URL must start with http:// or https://", part)
+	}
+	seenKeys := map[string]bool{}
+	for _, f := range fields[2:] {
+		key, val, ok := strings.Cut(f, "=")
+		key, val = strings.TrimSpace(key), strings.TrimSpace(val)
+		if !ok || val == "" {
+			return TargetSeed{}, fmt.Errorf("TARGETS entry %q: suffix %q: want key=value", part, f)
+		}
+		if seenKeys[key] {
+			return TargetSeed{}, fmt.Errorf("TARGETS entry %q: duplicate suffix %q", part, key)
+		}
+		seenKeys[key] = true
+		switch key {
+		case "fresh":
+			if !isHTTPURL(val) {
+				return TargetSeed{}, fmt.Errorf("TARGETS entry %q: fresh URL must start with http:// or https://", part)
+			}
+			seed.FreshURL = val
+		case "max_age":
+			n, err := strconv.Atoi(val)
+			if err != nil || n <= 0 {
+				return TargetSeed{}, fmt.Errorf("TARGETS entry %q: max_age must be a positive number of seconds", part)
+			}
+			seed.FreshMaxAgeSeconds = n
+		default:
+			return TargetSeed{}, fmt.Errorf("TARGETS entry %q: unknown suffix %q (want fresh= or max_age=)", part, key)
+		}
+	}
+	if seed.FreshMaxAgeSeconds > 0 && seed.FreshURL == "" {
+		return TargetSeed{}, fmt.Errorf("TARGETS entry %q: max_age requires a fresh= URL", part)
+	}
+	return seed, nil
+}
+
+func isHTTPURL(s string) bool {
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
 }
 
 func envOr(key, def string) string {

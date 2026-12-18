@@ -50,8 +50,9 @@ func TestAPITargetsAndEvents(t *testing.T) {
 			LastOK: &up, LastStatusCode: 200, LastLatencyMs: 42, Uptime24hPct: &uptime,
 		}},
 		events: []monitor.Event{{
-			ID: 1, TargetID: 1, Target: "settle", FromState: monitor.StateUnknown,
-			ToState: monitor.StateUp, At: now, Detail: "health check ok (HTTP 200, 42 ms)",
+			ID: 1, TargetID: 1, Target: "settle", Type: monitor.EventHealth,
+			FromState: string(monitor.StateUnknown), ToState: string(monitor.StateUp),
+			At: now, Detail: "health check ok (HTTP 200, 42 ms)",
 		}},
 	}}).Routes()
 
@@ -69,7 +70,7 @@ func TestAPITargetsAndEvents(t *testing.T) {
 		Events []monitor.Event `json:"events"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &evBody); err != nil || len(evBody.Events) != 1 ||
-		evBody.Events[0].ToState != monitor.StateUp {
+		evBody.Events[0].ToState != string(monitor.StateUp) {
 		t.Fatalf("api/events = %s (err %v)", rec.Body.String(), err)
 	}
 }
@@ -82,5 +83,66 @@ func TestDashboardRenders(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "No targets registered yet.") {
 		t.Fatalf("dashboard missing empty state: %s", rec.Body.String())
+	}
+}
+
+// TestAPITargetsOverallStatus pins the computed overall_status: the
+// worst component wins, so a healthy service with a stale backup
+// reports STALE, not UP.
+func TestAPITargetsOverallStatus(t *testing.T) {
+	srv := (&Server{Store: &fakeReader{
+		targets: []monitor.Target{{
+			ID: 1, Name: "atlas", HealthURL: "https://atlas.example/healthz",
+			IntervalSeconds: 60, State: monitor.StateUp,
+			FreshURL: "https://atlas.example/fresh", FreshMaxAgeSeconds: 93600,
+			FreshState: monitor.FreshStale,
+		}},
+	}}).Routes()
+	rec := get(t, srv, "/api/targets")
+	var body struct {
+		Targets []struct {
+			Name          string `json:"name"`
+			OverallStatus string `json:"overall_status"`
+		} `json:"targets"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || len(body.Targets) != 1 {
+		t.Fatalf("api/targets = %s (err %v)", rec.Body.String(), err)
+	}
+	if body.Targets[0].OverallStatus != "STALE" {
+		t.Fatalf("overall_status = %q, want STALE", body.Targets[0].OverallStatus)
+	}
+}
+
+// TestDashboardStage2Cells pins the cert and backup cells: an
+// expiring cert shows its days left, a stale backup shows its age
+// and the STALE marker, and an HTTP-only target shows the grey dash.
+func TestDashboardStage2Cells(t *testing.T) {
+	now := time.Now().UTC()
+	days := 10
+	backup := now.Add(-30 * time.Hour)
+	srv := (&Server{Store: &fakeReader{
+		targets: []monitor.Target{
+			{
+				ID: 1, Name: "atlas", HealthURL: "https://atlas.example/healthz",
+				IntervalSeconds: 60, State: monitor.StateUp,
+				CertState: monitor.CertExpiring, CertDaysLeft: &days,
+				FreshURL: "https://atlas.example/fresh", FreshMaxAgeSeconds: 93600,
+				FreshState: monitor.FreshStale, LastBackupAt: &backup,
+			},
+			{
+				ID: 2, Name: "plain", HealthURL: "http://plain.example/healthz",
+				IntervalSeconds: 60, State: monitor.StateUp,
+			},
+		},
+	}}).Routes()
+	rec := get(t, srv, "/")
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dashboard = %d", rec.Code)
+	}
+	for _, want := range []string{"10d", "STALE", "1d6h ago"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("dashboard missing %q:\n%s", want, body)
+		}
 	}
 }

@@ -40,16 +40,26 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// targetJSON is a target as the API serves it: the stored fields
+// plus the computed overall status (worst of health, cert and
+// freshness), which is derived, never stored.
+type targetJSON struct {
+	monitor.Target
+	OverallStatus string `json:"overall_status"`
+}
+
 func (s *Server) apiTargets(w http.ResponseWriter, r *http.Request) {
 	targets, err := s.Store.ListTargets(r.Context())
 	if err != nil {
 		s.fail(w, "listing targets", err)
 		return
 	}
-	if targets == nil {
-		targets = []monitor.Target{}
+	out := make([]targetJSON, 0, len(targets))
+	for _, t := range targets {
+		label, _ := t.OverallStatus()
+		out = append(out, targetJSON{Target: t, OverallStatus: label})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"targets": targets})
+	writeJSON(w, http.StatusOK, map[string]any{"targets": out})
 }
 
 func (s *Server) apiEvents(w http.ResponseWriter, r *http.Request) {
@@ -64,9 +74,62 @@ func (s *Server) apiEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
 }
 
+// targetRow is one dashboard row: the target plus everything the
+// template renders precomputed — the overall badge, and the cert
+// and backup cells with their severity classes — so the template
+// itself stays free of logic.
+type targetRow struct {
+	monitor.Target
+	OverallLabel string
+	OverallClass string
+	HealthClass  string
+	CertText     string
+	CertClass    string
+	BackupText   string
+	BackupClass  string
+}
+
 type dashboardData struct {
-	Targets []monitor.Target
+	Targets []targetRow
 	Events  []monitor.Event
+}
+
+func makeRow(t monitor.Target, now time.Time) targetRow {
+	label, severity := t.OverallStatus()
+	row := targetRow{
+		Target:       t,
+		OverallLabel: label,
+		OverallClass: severityClass(severity),
+		HealthClass:  badgeClass(t.State),
+		CertText:     "—",
+		BackupText:   "—",
+	}
+	if monitor.IsHTTPS(t.HealthURL) && t.CertDaysLeft != nil {
+		switch t.CertState {
+		case monitor.CertExpired:
+			row.CertText, row.CertClass = "expired", "bad"
+		case monitor.CertCritical:
+			row.CertText, row.CertClass = fmt.Sprintf("%dd", *t.CertDaysLeft), "bad"
+		case monitor.CertExpiring:
+			row.CertText, row.CertClass = fmt.Sprintf("%dd", *t.CertDaysLeft), "warn"
+		default:
+			row.CertText = fmt.Sprintf("%dd", *t.CertDaysLeft)
+		}
+	}
+	if t.FreshURL != "" && t.FreshState != "" {
+		switch {
+		case t.LastBackupAt == nil:
+			row.BackupText, row.BackupClass = "never", "bad"
+		default:
+			age := now.Sub(*t.LastBackupAt)
+			row.BackupText = monitor.FormatAge(age) + " ago"
+			if t.FreshState == monitor.FreshStale {
+				row.BackupText += " · STALE"
+				row.BackupClass = "bad"
+			}
+		}
+	}
+	return row
 }
 
 func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
@@ -84,8 +147,13 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, "listing events", err)
 		return
 	}
+	now := time.Now()
+	rows := make([]targetRow, 0, len(targets))
+	for _, t := range targets {
+		rows = append(rows, makeRow(t, now))
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := dashboardTmpl.Execute(w, dashboardData{Targets: targets, Events: events}); err != nil {
+	if err := dashboardTmpl.Execute(w, dashboardData{Targets: rows, Events: events}); err != nil {
 		log.Printf("rendering dashboard: %v", err)
 	}
 }
@@ -108,6 +176,36 @@ func badgeClass(s monitor.State) string {
 	case monitor.StateUp:
 		return "up"
 	case monitor.StateDown:
+		return "down"
+	default:
+		return "unknown"
+	}
+}
+
+// severityClass maps OverallStatus severities to badge classes:
+// 0 fine, 1 unknown, 2 warning, 3 bad.
+func severityClass(severity int) string {
+	switch severity {
+	case 0:
+		return "up"
+	case 2:
+		return "warn"
+	case 3:
+		return "down"
+	default:
+		return "unknown"
+	}
+}
+
+// eventBadgeClass colours an event by its destination state, across
+// all three vocabularies (health, cert, freshness).
+func eventBadgeClass(e monitor.Event) string {
+	switch e.ToState {
+	case "UP", "FRESH", "OK":
+		return "up"
+	case "EXPIRING":
+		return "warn"
+	case "DOWN", "STALE", "CRITICAL", "EXPIRED":
 		return "down"
 	default:
 		return "unknown"
@@ -140,11 +238,11 @@ func fmtLatency(t monitor.Target) string {
 }
 
 var dashboardTmpl = template.Must(template.New("dashboard").Funcs(template.FuncMap{
-	"badge":   badgeClass,
 	"ftime":   fmtTime,
 	"etime":   fmtEventTime,
 	"uptime":  fmtUptime,
 	"latency": fmtLatency,
+	"evbadge": eventBadgeClass,
 	"arrow":   func(e monitor.Event) string { return fmt.Sprintf("%s → %s", e.FromState, e.ToState) },
 }).Parse(`<!DOCTYPE html>
 <html lang="en">
@@ -171,7 +269,10 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(template.FuncM
            font-size: 12px; font-weight: 700; }
   .badge.up { background: #052e16; color: #4ade80; border: 1px solid #166534; }
   .badge.down { background: #2e0505; color: #f87171; border: 1px solid #991b1b; }
+  .badge.warn { background: #2e2005; color: #fbbf24; border: 1px solid #92400e; }
   .badge.unknown { background: #1e293b; color: #94a3b8; border: 1px solid #334155; }
+  .warn { color: #fbbf24; }
+  .bad { color: #f87171; }
   .empty { color: #64748b; padding: 12px 8px; font-size: 14px; }
   .detail { color: #94a3b8; }
 </style>
@@ -179,20 +280,22 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(template.FuncM
 <body>
 <main>
   <h1><span class="accent">watchpost</span> — service watchdog</h1>
-  <p class="sub">Health checks every minute. Two failures in a row means DOWN; the first success means UP again. Only real recorded checks are shown.</p>
+  <p class="sub">Health checks every minute (two failures in a row means DOWN), certificate expiry hourly, backup freshness every 10 minutes. The status badge is the worst of the three. Only real recorded checks are shown.</p>
 
   <h2>Targets</h2>
   <section>
   {{if .Targets}}
     <table>
-      <tr><th>Target</th><th>State</th><th>Last check</th><th>Latency</th><th>Failures</th><th>Uptime 24h</th></tr>
+      <tr><th>Target</th><th>Status</th><th>Health</th><th>Cert</th><th>Backup</th><th>Last check</th><th>Latency</th><th>Uptime 24h</th></tr>
       {{range .Targets}}
       <tr>
         <td>{{.Name}}</td>
-        <td><span class="badge {{badge .State}}">{{.State}}</span></td>
+        <td><span class="badge {{.OverallClass}}">{{.OverallLabel}}</span></td>
+        <td><span class="badge {{.HealthClass}}">{{.State}}</span>{{if .ConsecutiveFailures}} <span class="detail">×{{.ConsecutiveFailures}}</span>{{end}}</td>
+        <td><span class="{{.CertClass}}">{{.CertText}}</span></td>
+        <td><span class="{{.BackupClass}}">{{.BackupText}}</span></td>
         <td>{{ftime .LastCheckAt}}</td>
-        <td>{{latency .}}</td>
-        <td>{{.ConsecutiveFailures}}</td>
+        <td>{{latency .Target}}</td>
         <td>{{uptime .Uptime24hPct}}</td>
       </tr>
       {{end}}
@@ -211,7 +314,7 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(template.FuncM
       <tr>
         <td>{{etime .At}}</td>
         <td>{{.Target}}</td>
-        <td><span class="badge {{badge .ToState}}">{{arrow .}}</span></td>
+        <td><span class="badge {{evbadge .}}">{{arrow .}}</span></td>
         <td class="detail">{{.Detail}}</td>
       </tr>
       {{end}}

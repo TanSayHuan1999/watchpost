@@ -3,8 +3,10 @@
 // It exists because the failures that hurt are silent: a nightly
 // backup that never ran, a service wiped by a server rebuild and
 // found days later. watchpost polls every target's health endpoint
-// every minute, debounces the blips, records every transition, and
-// (in later stages) shouts when something stops being fine.
+// every minute, its certificate expiry hourly and its backup
+// freshness every 10 minutes, debounces the blips, records every
+// transition, and (in later stages) shouts when something stops
+// being fine.
 package main
 
 import (
@@ -47,10 +49,20 @@ func main() {
 	if _, err := pool.Exec(ctx, migrations.InitSQL); err != nil {
 		log.Fatalf("applying migrations: %v", err)
 	}
+	if _, err := pool.Exec(ctx, migrations.Stage2SQL); err != nil {
+		log.Fatalf("applying stage 2 migrations: %v", err)
+	}
 	st := &store.PostgresStore{Pool: pool}
 	seeds := make([]monitor.Target, len(cfg.Targets))
 	for i, t := range cfg.Targets {
-		seeds[i] = monitor.Target{Name: t.Name, HealthURL: t.HealthURL}
+		maxAge := t.FreshMaxAgeSeconds
+		if t.FreshURL != "" && maxAge <= 0 {
+			maxAge = monitor.DefaultFreshMaxAgeSeconds
+		}
+		seeds[i] = monitor.Target{
+			Name: t.Name, HealthURL: t.HealthURL,
+			FreshURL: t.FreshURL, FreshMaxAgeSeconds: maxAge,
+		}
 	}
 	if err := st.SeedTargets(ctx, seeds); err != nil {
 		log.Fatalf("seeding targets: %v", err)

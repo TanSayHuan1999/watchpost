@@ -69,6 +69,26 @@ type Target struct {
 	// Uptime24hPct is the percentage of successful checks in the last
 	// 24 hours, or nil when the target has no checks in that window.
 	Uptime24hPct *float64 `json:"uptime_24h_pct"`
+
+	// Freshness configuration (stage 2), seeded from TARGETS. Both
+	// are zero when the target declares no freshness check.
+	FreshURL           string `json:"fresh_url,omitempty"`
+	FreshMaxAgeSeconds int    `json:"fresh_max_age_seconds,omitempty"`
+	// FreshState is the latest freshness verdict: "" before the
+	// first freshness check, then FRESH or STALE.
+	FreshState     FreshState `json:"fresh_state"`
+	LastBackupAt   *time.Time `json:"last_backup_at"`
+	FreshCheckedAt *time.Time `json:"fresh_checked_at"`
+	FreshError     string     `json:"fresh_error"`
+
+	// CertState is the latest TLS verdict: "" for non-HTTPS targets
+	// and before the first cert check, then OK, EXPIRING (<=14d),
+	// CRITICAL (<=7d) or EXPIRED. CertDaysLeft is nil whenever
+	// CertState is "".
+	CertState     CertState  `json:"cert_state"`
+	CertDaysLeft  *int       `json:"cert_days_left"`
+	CertNotAfter  *time.Time `json:"cert_not_after"`
+	CertCheckedAt *time.Time `json:"cert_checked_at"`
 }
 
 // Result is the outcome of one health check.
@@ -80,13 +100,28 @@ type Result struct {
 	Error      string
 }
 
-// Event is one state transition.
+// Event types recorded in the events table. Health is the stage-1
+// state transition; the rest arrive with the stage-2 check types.
+const (
+	EventHealth       = "health"
+	EventCertExpiring = "cert_expiring"
+	EventCertExpired  = "cert_expired"
+	EventBackupStale  = "backup_stale"
+	EventBackupFresh  = "backup_fresh"
+)
+
+// Event is one recorded transition or alert. FromState/ToState are
+// plain strings because three vocabularies share them: health
+// states (UNKNOWN/UP/DOWN) for health events, cert zones
+// (OK/EXPIRING/CRITICAL/EXPIRED) for cert events, freshness states
+// (UNKNOWN/FRESH/STALE) for backup events. Type says which.
 type Event struct {
 	ID        int64     `json:"id"`
 	TargetID  int64     `json:"target_id"`
 	Target    string    `json:"target"`
-	FromState State     `json:"from_state"`
-	ToState   State     `json:"to_state"`
+	Type      string    `json:"type"`
+	FromState string    `json:"from_state"`
+	ToState   string    `json:"to_state"`
 	At        time.Time `json:"at"`
 	Detail    string    `json:"detail"`
 }
@@ -101,6 +136,16 @@ type Store interface {
 	// on a transition, writes the event. It returns the event, or nil
 	// when the state did not change.
 	RecordResult(ctx context.Context, targetID int64, r Result) (*Event, error)
+	// RecordCertResult stores one cert observation and updates the
+	// target's cert fields. It returns an event only when the
+	// observation enters a worse alert zone than any before it
+	// (crossing into <=14d, then <=7d, then expired) — repeated
+	// observations inside one zone return nil.
+	RecordCertResult(ctx context.Context, targetID int64, r CertResult) (*Event, error)
+	// RecordFreshnessResult stores one freshness observation and
+	// updates the target's freshness fields. It returns an event on
+	// a FRESH/STALE transition, nil when the verdict is unchanged.
+	RecordFreshnessResult(ctx context.Context, targetID int64, r FreshnessResult) (*Event, error)
 	LatestEvents(ctx context.Context, limit int) ([]Event, error)
 }
 
@@ -110,6 +155,21 @@ type Checker struct {
 	Store  Store
 	Client *http.Client // nil means a default client with a 10s timeout
 	Logf   func(format string, args ...any)
+
+	// CertInterval and FreshnessInterval override the per-target
+	// stage-2 poll intervals (hourly / 10 minutes) when positive —
+	// production leaves them zero; tests drive the Once methods
+	// directly instead.
+	CertInterval      time.Duration
+	FreshnessInterval time.Duration
+
+	// CertExpiry fetches a target's certificate expiry; nil means
+	// FetchCertExpiry (a real TLS handshake). Tests substitute a fake
+	// when they do not want a live TLS server.
+	CertExpiry func(ctx context.Context, healthURL string) (time.Time, error)
+	// LastBackup fetches a freshness URL's last-backup timestamp;
+	// nil means FetchLastBackup over the checker's HTTP client.
+	LastBackup func(ctx context.Context, freshURL string) (time.Time, error)
 }
 
 func (c *Checker) httpClient() *http.Client {
@@ -169,6 +229,12 @@ func (c *Checker) Run(ctx context.Context) error {
 	}
 	for _, t := range targets {
 		go c.loop(ctx, t)
+		if IsHTTPS(t.HealthURL) {
+			go c.certLoop(ctx, t)
+		}
+		if t.FreshURL != "" {
+			go c.freshLoop(ctx, t)
+		}
 	}
 	<-ctx.Done()
 	return nil

@@ -26,12 +26,29 @@ machine is deliberately conservative — one blip is not an outage:
 - `UP → DOWN` only after **2 consecutive failures**
 - `DOWN → UP` on the first successful check
 
+Since stage 2 it also watches the two slow silent failures:
+
+- **TLS expiry** — every HTTPS target's certificate is re-read
+  hourly. Entering the **≤14 days** zone raises a `cert_expiring`
+  event, entering **≤7 days** raises it again, and an expired
+  certificate raises `cert_expired` — once per crossing, never
+  hourly spam. A renewal silently re-arms the thresholds.
+- **Backup freshness** — a target can declare a freshness URL (see
+  the contract below), polled every 10 minutes. When the last backup
+  ages past the target's threshold, a `backup_stale` event fires;
+  when a new backup lands, `backup_fresh`. A backup that has never
+  been observed at all counts as stale — unprovable is not fresh.
+
+The dashboard's status badge per target is the **worst** of the
+three verdicts (health, cert, freshness), with each component shown
+separately so the reader sees *which* thing is wrong.
+
 ## Status
 
-Stage 1 of 5 is built: checker core, state machine, event log,
-dashboard and JSON API. Planned, **not yet built**:
+Stages 1–2 of 5 are built: checker core, state machine, event log,
+dashboard and JSON API; TLS certificate expiry and backup-freshness
+checks. Planned, **not yet built**:
 
-- Stage 2: TLS certificate expiry + backup-freshness checks
 - Stage 3: deployed-version vs GitHub main + ntfy push alerts
 - Stage 4: deploy to the VPS and watch the real fleet
 - Stage 5: usage guide + demo video
@@ -57,9 +74,9 @@ go run ./cmd/watchpost
 | Route | What it returns |
 |---|---|
 | `GET /healthz` | `{"ok":true}` |
-| `GET /` | Dashboard: per-target state badge, last check, latency, consecutive failures, 24h uptime %, latest 20 events |
-| `GET /api/targets` | Targets with current state as JSON |
-| `GET /api/events` | Latest state transitions as JSON |
+| `GET /` | Dashboard: per-target overall badge (worst of health/cert/backup), the three components, last check, latency, 24h uptime %, latest 20 events |
+| `GET /api/targets` | Targets with current state as JSON, including cert days left, freshness verdict and the computed `overall_status` |
+| `GET /api/events` | Latest transitions and alerts as JSON, each with a `type` (`health`, `cert_expiring`, `cert_expired`, `backup_stale`, `backup_fresh`) |
 
 ## Config
 
@@ -67,12 +84,51 @@ go run ./cmd/watchpost
 |---|---|---|---|
 | `DATABASE_URL` | yes | — | PostgreSQL DSN. No in-memory fallback, by design: a watchdog that forgets on restart fakes the history it exists to keep. |
 | `PORT` | no | `8090` | HTTP listen port |
-| `TARGETS` | no | — | Comma-separated `name\|healthURL` pairs, seeded into the registry at startup |
+| `TARGETS` | no | — | Comma-separated target entries, seeded into the registry at startup. Format below. |
 
-Each target polls every 60 seconds (per-target `interval_seconds`
-column, default 60). A check succeeds only on HTTP 200, with a 10s
-timeout; every check is stored, transitions additionally write an
-event row.
+### TARGETS format
+
+Each entry is `name|healthURL`, optionally followed by freshness
+suffixes (stage 2):
+
+```
+name|healthURL[|fresh=<url>][|max_age=<seconds>]
+```
+
+```sh
+TARGETS='atlas|https://atlas.eveningstack.com/healthz|fresh=https://atlas.eveningstack.com/freshness|max_age=93600,settle|https://settle.eveningstack.com/healthz'
+```
+
+- `fresh=<url>` declares the target's backup-freshness endpoint
+  (contract below). Omit it and the target gets no freshness check.
+- `max_age=<seconds>` is the staleness threshold for that target.
+  Without it, the default is **93600 (26h)** — a nightly backup may
+  run up to 2h late before it counts as missed. `max_age` without
+  `fresh` is a configuration error.
+
+Each target health-polls every 60 seconds (per-target
+`interval_seconds` column, default 60). A check succeeds only on
+HTTP 200, with a 10s timeout; every check is stored, transitions
+additionally write an event row. Certificates of HTTPS targets are
+re-read every hour; freshness URLs are polled every 10 minutes.
+
+### Backup freshness contract
+
+The freshness URL is a plain HTTP(S) GET endpoint the target (or a
+small sidecar next to it) serves. It must return HTTP 200 with a
+JSON body carrying one field — the time the last successful backup
+completed, as an RFC3339 timestamp:
+
+```json
+{"last_backup_at": "2026-12-18T03:00:00Z"}
+```
+
+watchpost polls it every 10 minutes. If `now − last_backup_at`
+exceeds the target's `max_age`, the target is STALE. If the endpoint
+is unreachable, watchpost keeps judging from the last timestamp it
+did see, so a dead freshness endpoint cannot mask a backup that
+then ages out. (Atlas's on-box freshness log is adapted to this
+contract in stage 4.)
 
 ## Stack
 
