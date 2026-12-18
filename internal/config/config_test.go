@@ -28,6 +28,83 @@ func TestParseTargets(t *testing.T) {
 	}
 }
 
+// TestParseTargetsVersion pins the stage-3 suffix fields: version=
+// and repo= extend an entry in either order and are required
+// together; stage-1/2 entries stay valid; malformed forms are
+// rejected.
+func TestParseTargetsVersion(t *testing.T) {
+	targets, err := ParseTargets("settle|https://settle.example/healthz|version=https://settle.example/version|repo=TanSayHuan1999/settle," +
+		"relay|https://relay.example/healthz|repo=owner/relay|version=http://relay.example/version," +
+		"plain|https://plain.example/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 3 {
+		t.Fatalf("targets = %+v", targets)
+	}
+	if targets[0].VersionURL != "https://settle.example/version" || targets[0].VersionRepo != "TanSayHuan1999/settle" {
+		t.Fatalf("settle = %+v", targets[0])
+	}
+	if targets[1].VersionURL != "http://relay.example/version" || targets[1].VersionRepo != "owner/relay" {
+		t.Fatalf("relay = %+v", targets[1])
+	}
+	if targets[2].VersionURL != "" || targets[2].VersionRepo != "" {
+		t.Fatalf("plain = %+v, want no version fields", targets[2])
+	}
+	for _, bad := range []string{
+		"a|http://x/1|version=http://x/v",                   // version without repo
+		"a|http://x/1|repo=owner/x",                         // repo without version
+		"a|http://x/1|version=ftp://x/v|repo=o/x",           // version not http(s)
+		"a|http://x/1|version=http://x/v|repo=noslash",      // repo without slash
+		"a|http://x/1|version=http://x/v|repo=a/b/c",        // repo with two slashes
+		"a|http://x/1|version=http://x/v|repo=/x",           // empty owner
+		"a|http://x/1|version=http://x/v|repo=o/",           // empty name
+		"a|http://x/1|version=http://x/v|repo=o/x|repo=o/y", // duplicate suffix
+	} {
+		if _, err := ParseTargets(bad); err == nil {
+			t.Errorf("ParseTargets(%q): expected error", bad)
+		}
+	}
+}
+
+// TestLoadStage3Env pins the stage-3 environment defaults: ntfy
+// server and GitHub API base default, the topic and token default
+// to unset.
+func TestLoadStage3Env(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/watchpost")
+	t.Setenv("TARGETS", "")
+	t.Setenv("NTFY_TOPIC", "")
+	t.Setenv("NTFY_SERVER", "")
+	t.Setenv("GITHUB_API_BASE", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.NtfyTopic != "" || cfg.GitHubToken != "" {
+		t.Fatalf("topic/token = %q/%q, want both unset", cfg.NtfyTopic, cfg.GitHubToken)
+	}
+	if cfg.NtfyServer != "https://ntfy.sh" {
+		t.Fatalf("NtfyServer = %q, want https://ntfy.sh", cfg.NtfyServer)
+	}
+	if cfg.GitHubAPIBase != "https://api.github.com" {
+		t.Fatalf("GitHubAPIBase = %q, want https://api.github.com", cfg.GitHubAPIBase)
+	}
+
+	t.Setenv("NTFY_TOPIC", "watchpost-test-topic")
+	t.Setenv("NTFY_SERVER", "https://ntfy.example")
+	t.Setenv("GITHUB_API_BASE", "http://127.0.0.1:9/gh")
+	t.Setenv("GITHUB_TOKEN", "tok")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.NtfyTopic != "watchpost-test-topic" || cfg.NtfyServer != "https://ntfy.example" ||
+		cfg.GitHubAPIBase != "http://127.0.0.1:9/gh" || cfg.GitHubToken != "tok" {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+}
+
 // TestParseTargetsFreshness pins the stage-2 suffix fields: fresh=
 // and max_age= extend an entry in either order, stage-1 entries stay
 // valid, and malformed suffixes are rejected.

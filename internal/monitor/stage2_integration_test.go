@@ -44,6 +44,9 @@ func stage2Setup(t *testing.T) (*pgxpool.Pool, *store.PostgresStore) {
 	if _, err := pool.Exec(ctx, migrations.Stage2SQL); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := pool.Exec(ctx, migrations.Stage3SQL); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := pool.Exec(ctx, `TRUNCATE events, checks, cert_checks, freshness_checks, targets RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatal(err)
 	}

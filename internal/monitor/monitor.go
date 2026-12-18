@@ -89,6 +89,19 @@ type Target struct {
 	CertDaysLeft  *int       `json:"cert_days_left"`
 	CertNotAfter  *time.Time `json:"cert_not_after"`
 	CertCheckedAt *time.Time `json:"cert_checked_at"`
+
+	// Version configuration (stage 3), seeded from TARGETS. Both
+	// are empty when the target declares no version check.
+	VersionURL  string `json:"version_url,omitempty"`
+	VersionRepo string `json:"version_repo,omitempty"`
+	// DeployedSHA/HeadSHA are the two commits from the latest
+	// successful version poll (either may be short — the deployed
+	// one often is). VersionState is "" before the first poll, then
+	// CURRENT, BEHIND or UNKNOWN.
+	DeployedSHA      string       `json:"deployed_sha,omitempty"`
+	HeadSHA          string       `json:"head_sha,omitempty"`
+	VersionState     VersionState `json:"version_state"`
+	VersionCheckedAt *time.Time   `json:"version_checked_at"`
 }
 
 // Result is the outcome of one health check.
@@ -101,20 +114,24 @@ type Result struct {
 }
 
 // Event types recorded in the events table. Health is the stage-1
-// state transition; the rest arrive with the stage-2 check types.
+// state transition; the rest arrive with the stage-2 and stage-3
+// check types.
 const (
-	EventHealth       = "health"
-	EventCertExpiring = "cert_expiring"
-	EventCertExpired  = "cert_expired"
-	EventBackupStale  = "backup_stale"
-	EventBackupFresh  = "backup_fresh"
+	EventHealth         = "health"
+	EventCertExpiring   = "cert_expiring"
+	EventCertExpired    = "cert_expired"
+	EventBackupStale    = "backup_stale"
+	EventBackupFresh    = "backup_fresh"
+	EventVersionDrift   = "version_drift"
+	EventVersionCurrent = "version_current"
 )
 
 // Event is one recorded transition or alert. FromState/ToState are
-// plain strings because three vocabularies share them: health
+// plain strings because four vocabularies share them: health
 // states (UNKNOWN/UP/DOWN) for health events, cert zones
 // (OK/EXPIRING/CRITICAL/EXPIRED) for cert events, freshness states
-// (UNKNOWN/FRESH/STALE) for backup events. Type says which.
+// (UNKNOWN/FRESH/STALE) for backup events, version states
+// (UNKNOWN/CURRENT/BEHIND) for version events. Type says which.
 type Event struct {
 	ID        int64     `json:"id"`
 	TargetID  int64     `json:"target_id"`
@@ -124,6 +141,11 @@ type Event struct {
 	ToState   string    `json:"to_state"`
 	At        time.Time `json:"at"`
 	Detail    string    `json:"detail"`
+	// AlertStatus is the outcome of the latest alert attempt for
+	// this event (stage 3): AlertSent, AlertFailed or
+	// AlertNotConfigured, or "" when no attempt was recorded (the
+	// event was not alert-worthy, or alerting never saw it).
+	AlertStatus string `json:"alert_status,omitempty"`
 }
 
 // Store is the persistence the checker and the HTTP surface need.
@@ -146,6 +168,12 @@ type Store interface {
 	// updates the target's freshness fields. It returns an event on
 	// a FRESH/STALE transition, nil when the verdict is unchanged.
 	RecordFreshnessResult(ctx context.Context, targetID int64, r FreshnessResult) (*Event, error)
+	// RecordVersionResult stores one version observation and
+	// updates the target's version fields. It returns an event only
+	// on entering BEHIND (version_drift) or returning from BEHIND
+	// to CURRENT (version_current); repeated polls in the same
+	// verdict, and polls that could not fetch (UNKNOWN), return nil.
+	RecordVersionResult(ctx context.Context, targetID int64, r VersionResult) (*Event, error)
 	LatestEvents(ctx context.Context, limit int) ([]Event, error)
 }
 
@@ -163,6 +191,20 @@ type Checker struct {
 	CertInterval      time.Duration
 	FreshnessInterval time.Duration
 
+	// VersionInterval overrides the per-target stage-3 poll
+	// interval (30 minutes) when positive, same deal as above.
+	VersionInterval time.Duration
+
+	// GitHubAPIBase and GitHubToken configure the version check's
+	// GitHub calls; empty base means DefaultGitHubAPIBase, empty
+	// token means unauthenticated.
+	GitHubAPIBase string
+	GitHubToken   string
+
+	// Alerter, when set, is handed every event the checker records,
+	// immediately after recording. Nil means events are only logged.
+	Alerter *Dispatcher
+
 	// CertExpiry fetches a target's certificate expiry; nil means
 	// FetchCertExpiry (a real TLS handshake). Tests substitute a fake
 	// when they do not want a live TLS server.
@@ -170,6 +212,12 @@ type Checker struct {
 	// LastBackup fetches a freshness URL's last-backup timestamp;
 	// nil means FetchLastBackup over the checker's HTTP client.
 	LastBackup func(ctx context.Context, freshURL string) (time.Time, error)
+	// DeployedCommit fetches a version URL's reported commit; nil
+	// means FetchDeployedCommit over the checker's HTTP client.
+	DeployedCommit func(ctx context.Context, versionURL string) (string, error)
+	// HeadCommit fetches a repo's main head commit; nil means
+	// FetchHeadCommit against GitHubAPIBase/GitHubToken.
+	HeadCommit func(ctx context.Context, repo string) (string, error)
 }
 
 func (c *Checker) httpClient() *http.Client {
@@ -182,6 +230,15 @@ func (c *Checker) httpClient() *http.Client {
 func (c *Checker) logf(format string, args ...any) {
 	if c.Logf != nil {
 		c.Logf(format, args...)
+	}
+}
+
+// dispatch hands a freshly recorded event to the alerter, if one is
+// wired. Alerting runs after the event is safely stored and never
+// feeds back into checking.
+func (c *Checker) dispatch(ctx context.Context, ev *Event) {
+	if c.Alerter != nil {
+		c.Alerter.Dispatch(ctx, ev)
 	}
 }
 
@@ -216,6 +273,7 @@ func (c *Checker) CheckOnce(ctx context.Context, t Target) (Result, error) {
 	}
 	if ev != nil {
 		c.logf("watchpost: %s %s -> %s (%s)", t.Name, ev.FromState, ev.ToState, ev.Detail)
+		c.dispatch(ctx, ev)
 	}
 	return res, nil
 }
@@ -234,6 +292,9 @@ func (c *Checker) Run(ctx context.Context) error {
 		}
 		if t.FreshURL != "" {
 			go c.freshLoop(ctx, t)
+		}
+		if t.VersionURL != "" && t.VersionRepo != "" {
+			go c.versionLoop(ctx, t)
 		}
 	}
 	<-ctx.Done()

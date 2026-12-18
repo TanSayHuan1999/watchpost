@@ -20,18 +20,23 @@ type PostgresStore struct {
 }
 
 // SeedTargets inserts the configured targets, refreshing the health
-// URL and freshness declaration of any that already exist. New
-// targets start UNKNOWN with the default 60s interval.
+// URL and the freshness and version declarations of any that
+// already exist. New targets start UNKNOWN with the default 60s
+// interval.
 func (s *PostgresStore) SeedTargets(ctx context.Context, seeds []monitor.Target) error {
 	for _, t := range seeds {
 		if _, err := s.Pool.Exec(ctx, `
-			INSERT INTO targets (name, health_url, fresh_url, fresh_max_age_seconds)
-			VALUES ($1, $2, $3, $4)
+			INSERT INTO targets (name, health_url, fresh_url, fresh_max_age_seconds,
+			                     version_url, version_repo)
+			VALUES ($1, $2, $3, $4, $5, $6)
 			ON CONFLICT (name) DO UPDATE
 			   SET health_url = EXCLUDED.health_url,
 			       fresh_url = EXCLUDED.fresh_url,
-			       fresh_max_age_seconds = EXCLUDED.fresh_max_age_seconds`,
-			t.Name, t.HealthURL, t.FreshURL, t.FreshMaxAgeSeconds); err != nil {
+			       fresh_max_age_seconds = EXCLUDED.fresh_max_age_seconds,
+			       version_url = EXCLUDED.version_url,
+			       version_repo = EXCLUDED.version_repo`,
+			t.Name, t.HealthURL, t.FreshURL, t.FreshMaxAgeSeconds,
+			t.VersionURL, t.VersionRepo); err != nil {
 			return fmt.Errorf("seeding target %q: %w", t.Name, err)
 		}
 	}
@@ -47,7 +52,9 @@ const targetColumns = `
 	  WHERE c.target_id = t.id AND c.checked_at > now() - interval '24 hours'),
 	t.fresh_url, t.fresh_max_age_seconds, t.fresh_state, t.last_backup_at,
 	t.fresh_checked_at, t.fresh_error,
-	t.cert_state, t.cert_days_left, t.cert_not_after, t.cert_checked_at`
+	t.cert_state, t.cert_days_left, t.cert_not_after, t.cert_checked_at,
+	t.version_url, t.version_repo, t.deployed_sha, t.head_sha,
+	t.version_state, t.version_checked_at`
 
 func scanTarget(row pgx.Row) (monitor.Target, error) {
 	var t monitor.Target
@@ -56,7 +63,9 @@ func scanTarget(row pgx.Row) (monitor.Target, error) {
 		&t.LastStatusCode, &t.LastLatencyMs, &t.LastError, &t.Uptime24hPct,
 		&t.FreshURL, &t.FreshMaxAgeSeconds, &t.FreshState, &t.LastBackupAt,
 		&t.FreshCheckedAt, &t.FreshError,
-		&t.CertState, &t.CertDaysLeft, &t.CertNotAfter, &t.CertCheckedAt)
+		&t.CertState, &t.CertDaysLeft, &t.CertNotAfter, &t.CertCheckedAt,
+		&t.VersionURL, &t.VersionRepo, &t.DeployedSHA, &t.HeadSHA,
+		&t.VersionState, &t.VersionCheckedAt)
 	return t, err
 }
 
@@ -367,12 +376,27 @@ func freshDetail(state monitor.FreshState, last *time.Time, age, maxAge time.Dur
 	return detail
 }
 
-// LatestEvents returns the most recent state transitions, newest first.
+// LatestEvents returns the most recent state transitions, newest
+// first, each carrying the outcome of its latest alert attempt
+// (stage 3) — "" when no attempt was recorded for the event.
 func (s *PostgresStore) LatestEvents(ctx context.Context, limit int) ([]monitor.Event, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT e.id, e.target_id, t.name, e.type, e.from_state, e.to_state, e.at, e.detail
+		SELECT e.id, e.target_id, t.name, e.type, e.from_state, e.to_state, e.at, e.detail,
+		       CASE
+		           WHEN a.id IS NULL THEN ''
+		           WHEN a.ok THEN $2
+		           WHEN a.error = $3 THEN $4
+		           ELSE $5
+		       END
 		  FROM events e JOIN targets t ON t.id = e.target_id
-		 ORDER BY e.at DESC, e.id DESC LIMIT $1`, limit)
+		  LEFT JOIN LATERAL (
+		      SELECT a2.id, a2.ok, a2.error FROM alerts a2
+		       WHERE a2.event_id = e.id
+		       ORDER BY a2.id DESC LIMIT 1
+		  ) a ON true
+		 ORDER BY e.at DESC, e.id DESC LIMIT $1`,
+		limit, monitor.AlertSent, monitor.ErrNtfyNotConfigured,
+		monitor.AlertNotConfigured, monitor.AlertFailed)
 	if err != nil {
 		return nil, err
 	}
@@ -380,7 +404,7 @@ func (s *PostgresStore) LatestEvents(ctx context.Context, limit int) ([]monitor.
 	var out []monitor.Event
 	for rows.Next() {
 		var e monitor.Event
-		if err := rows.Scan(&e.ID, &e.TargetID, &e.Target, &e.Type, &e.FromState, &e.ToState, &e.At, &e.Detail); err != nil {
+		if err := rows.Scan(&e.ID, &e.TargetID, &e.Target, &e.Type, &e.FromState, &e.ToState, &e.At, &e.Detail, &e.AlertStatus); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

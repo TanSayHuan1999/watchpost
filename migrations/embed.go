@@ -10,3 +10,6 @@ var InitSQL string
 
 //go:embed 002_stage2.sql
 var Stage2SQL string
+
+//go:embed 003_stage3.sql
+var Stage3SQL string

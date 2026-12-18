@@ -75,9 +75,9 @@ func (s *Server) apiEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 // targetRow is one dashboard row: the target plus everything the
-// template renders precomputed — the overall badge, and the cert
-// and backup cells with their severity classes — so the template
-// itself stays free of logic.
+// template renders precomputed — the overall badge, and the cert,
+// backup and version cells with their severity classes — so the
+// template itself stays free of logic.
 type targetRow struct {
 	monitor.Target
 	OverallLabel string
@@ -87,6 +87,8 @@ type targetRow struct {
 	CertClass    string
 	BackupText   string
 	BackupClass  string
+	VersionText  string
+	VersionClass string
 }
 
 type dashboardData struct {
@@ -103,6 +105,7 @@ func makeRow(t monitor.Target, now time.Time) targetRow {
 		HealthClass:  badgeClass(t.State),
 		CertText:     "—",
 		BackupText:   "—",
+		VersionText:  "—",
 	}
 	if monitor.IsHTTPS(t.HealthURL) && t.CertDaysLeft != nil {
 		switch t.CertState {
@@ -127,6 +130,21 @@ func makeRow(t monitor.Target, now time.Time) targetRow {
 				row.BackupText += " · STALE"
 				row.BackupClass = "bad"
 			}
+		}
+	}
+	if t.VersionURL != "" {
+		switch t.VersionState {
+		case monitor.VersionCurrent:
+			row.VersionText = "current"
+		case monitor.VersionBehind:
+			row.VersionText, row.VersionClass = "BEHIND", "warn"
+		case monitor.VersionUnknown:
+			row.VersionText = "unknown"
+		default:
+			row.VersionText = "not checked yet"
+		}
+		if t.DeployedSHA != "" {
+			row.VersionText += " (" + monitor.ShortSHA(t.DeployedSHA) + ")"
 		}
 	}
 	return row
@@ -198,17 +216,33 @@ func severityClass(severity int) string {
 }
 
 // eventBadgeClass colours an event by its destination state, across
-// all three vocabularies (health, cert, freshness).
+// all four vocabularies (health, cert, freshness, version).
 func eventBadgeClass(e monitor.Event) string {
 	switch e.ToState {
-	case "UP", "FRESH", "OK":
+	case "UP", "FRESH", "OK", "CURRENT":
 		return "up"
-	case "EXPIRING":
+	case "EXPIRING", "BEHIND":
 		return "warn"
 	case "DOWN", "STALE", "CRITICAL", "EXPIRED":
 		return "down"
 	default:
 		return "unknown"
+	}
+}
+
+// alertNote renders an event's alert outcome for the events list:
+// "alert: sent", "alert: failed" or "alert: not configured" — and
+// "" for events no alert was recorded for.
+func alertNote(e monitor.Event) string {
+	switch e.AlertStatus {
+	case monitor.AlertSent:
+		return "alert: sent"
+	case monitor.AlertFailed:
+		return "alert: failed"
+	case monitor.AlertNotConfigured:
+		return "alert: not configured"
+	default:
+		return ""
 	}
 }
 
@@ -243,6 +277,7 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(template.FuncM
 	"uptime":  fmtUptime,
 	"latency": fmtLatency,
 	"evbadge": eventBadgeClass,
+	"alert":   alertNote,
 	"arrow":   func(e monitor.Event) string { return fmt.Sprintf("%s → %s", e.FromState, e.ToState) },
 }).Parse(`<!DOCTYPE html>
 <html lang="en">
@@ -280,13 +315,13 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(template.FuncM
 <body>
 <main>
   <h1><span class="accent">watchpost</span> — service watchdog</h1>
-  <p class="sub">Health checks every minute (two failures in a row means DOWN), certificate expiry hourly, backup freshness every 10 minutes. The status badge is the worst of the three. Only real recorded checks are shown.</p>
+  <p class="sub">Health checks every minute (two failures in a row means DOWN), certificate expiry hourly, backup freshness every 10 minutes, deployed version vs GitHub main every 30 minutes. The status badge is the worst of the four. Alert-worthy changes are pushed via ntfy and every attempt is recorded on its event. Only real recorded checks are shown.</p>
 
   <h2>Targets</h2>
   <section>
   {{if .Targets}}
     <table>
-      <tr><th>Target</th><th>Status</th><th>Health</th><th>Cert</th><th>Backup</th><th>Last check</th><th>Latency</th><th>Uptime 24h</th></tr>
+      <tr><th>Target</th><th>Status</th><th>Health</th><th>Cert</th><th>Backup</th><th>Version</th><th>Last check</th><th>Latency</th><th>Uptime 24h</th></tr>
       {{range .Targets}}
       <tr>
         <td>{{.Name}}</td>
@@ -294,6 +329,7 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(template.FuncM
         <td><span class="badge {{.HealthClass}}">{{.State}}</span>{{if .ConsecutiveFailures}} <span class="detail">×{{.ConsecutiveFailures}}</span>{{end}}</td>
         <td><span class="{{.CertClass}}">{{.CertText}}</span></td>
         <td><span class="{{.BackupClass}}">{{.BackupText}}</span></td>
+        <td><span class="{{.VersionClass}}">{{.VersionText}}</span></td>
         <td>{{ftime .LastCheckAt}}</td>
         <td>{{latency .Target}}</td>
         <td>{{uptime .Uptime24hPct}}</td>
@@ -315,7 +351,7 @@ var dashboardTmpl = template.Must(template.New("dashboard").Funcs(template.FuncM
         <td>{{etime .At}}</td>
         <td>{{.Target}}</td>
         <td><span class="badge {{evbadge .}}">{{arrow .}}</span></td>
-        <td class="detail">{{.Detail}}</td>
+        <td class="detail">{{.Detail}}{{if alert .}} · {{alert .}}{{end}}</td>
       </tr>
       {{end}}
     </table>

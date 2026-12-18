@@ -275,6 +275,7 @@ func (c *Checker) CheckCertOnce(ctx context.Context, t Target) (CertResult, erro
 	}
 	if ev != nil {
 		c.logf("watchpost: %s %s (%s)", t.Name, ev.Type, ev.Detail)
+		c.dispatch(ctx, ev)
 	}
 	return res, nil
 }
@@ -295,6 +296,7 @@ func (c *Checker) CheckFreshnessOnce(ctx context.Context, t Target) (FreshnessRe
 	}
 	if ev != nil {
 		c.logf("watchpost: %s %s (%s)", t.Name, ev.Type, ev.Detail)
+		c.dispatch(ctx, ev)
 	}
 	return res, nil
 }
@@ -347,20 +349,22 @@ func (c *Checker) freshCheck(ctx context.Context, t Target) {
 	}
 }
 
-// OverallStatus reduces a target's three component verdicts to the
-// one badge the dashboard leads with: the worst component wins, so
-// the badge never says UP while a part of the target is broken.
-// Severity is 0 (fine), 1 (unknown), 2 (warning) or 3 (bad); ties
-// break health first, then freshness, then cert — the order a human
-// would triage them. Unconfigured or not-yet-checked components
-// contribute nothing.
+// OverallStatus reduces a target's verdicts to the one badge the
+// dashboard leads with: the worst component wins, so the badge
+// never says UP while a part of the target is broken. Severity is
+// 0 (fine), 1 (unknown), 2 (warning) or 3 (bad); ties break health
+// first, then freshness, then cert, then version — the order a
+// human would triage them. Unconfigured or not-yet-checked
+// components contribute nothing. Version drift (stage 3) is a
+// warning, never an outage: a target running old code is still up,
+// so BEHIND sits at severity 2 with the lowest tie priority.
 func (t Target) OverallStatus() (label string, severity int) {
 	type candidate struct {
 		label    string
 		severity int
 		priority int
 	}
-	cands := make([]candidate, 0, 3)
+	cands := make([]candidate, 0, 4)
 	switch t.State {
 	case StateDown:
 		cands = append(cands, candidate{"DOWN", 3, 3})
@@ -389,6 +393,14 @@ func (t Target) OverallStatus() (label string, severity int) {
 			cands = append(cands, candidate{"EXPIRED", 3, 1})
 		case CertOK:
 			cands = append(cands, candidate{"UP", 0, 1})
+		}
+	}
+	if t.VersionURL != "" {
+		switch t.VersionState {
+		case VersionBehind:
+			cands = append(cands, candidate{"BEHIND", 2, 0})
+		case VersionCurrent:
+			cands = append(cands, candidate{"UP", 0, 0})
 		}
 	}
 	best := cands[0]

@@ -86,6 +86,77 @@ func TestDashboardRenders(t *testing.T) {
 	}
 }
 
+// TestDashboardStage3Cells pins the version cell and the alert
+// note: a BEHIND target shows "BEHIND" with its short deployed sha,
+// a CURRENT one shows "current", an unconfigured one the grey dash;
+// events carry their alert outcome as a note.
+func TestDashboardStage3Cells(t *testing.T) {
+	now := time.Now().UTC()
+	srv := (&Server{Store: &fakeReader{
+		targets: []monitor.Target{
+			{
+				ID: 1, Name: "behindsvc", HealthURL: "https://b.example/healthz",
+				IntervalSeconds: 60, State: monitor.StateUp,
+				VersionURL: "https://b.example/version", VersionRepo: "o/behindsvc",
+				VersionState: monitor.VersionBehind, DeployedSHA: "aaaa1111bbbb",
+			},
+			{
+				ID: 2, Name: "currentsvc", HealthURL: "https://c.example/healthz",
+				IntervalSeconds: 60, State: monitor.StateUp,
+				VersionURL: "https://c.example/version", VersionRepo: "o/currentsvc",
+				VersionState: monitor.VersionCurrent, DeployedSHA: "bbbb2222cccc",
+			},
+			{
+				ID: 3, Name: "plain", HealthURL: "http://plain.example/healthz",
+				IntervalSeconds: 60, State: monitor.StateUp,
+			},
+		},
+		events: []monitor.Event{
+			{ID: 1, TargetID: 1, Target: "behindsvc", Type: monitor.EventVersionDrift,
+				FromState: "CURRENT", ToState: "BEHIND", At: now,
+				Detail: "deployed aaaa111 is behind main cccc333 (o/behindsvc)", AlertStatus: monitor.AlertSent},
+			{ID: 2, TargetID: 3, Target: "plain", Type: monitor.EventHealth,
+				FromState: "UP", ToState: "DOWN", At: now,
+				Detail: "health check failed", AlertStatus: monitor.AlertNotConfigured},
+			{ID: 3, TargetID: 3, Target: "plain", Type: monitor.EventHealth,
+				FromState: "UNKNOWN", ToState: "UP", At: now, Detail: "health check ok"},
+		},
+	}}).Routes()
+	rec := get(t, srv, "/")
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dashboard = %d", rec.Code)
+	}
+	for _, want := range []string{"BEHIND", "aaaa111", "current", "bbbb222", "alert: sent", "alert: not configured"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("dashboard missing %q:\n%s", want, body)
+		}
+	}
+}
+
+// TestAPIEventsAlertStatus pins alert_status in the events API: the
+// store-computed outcome rides along on the event JSON.
+func TestAPIEventsAlertStatus(t *testing.T) {
+	now := time.Now().UTC()
+	srv := (&Server{Store: &fakeReader{
+		events: []monitor.Event{{
+			ID: 1, TargetID: 1, Target: "settle", Type: monitor.EventVersionDrift,
+			FromState: "CURRENT", ToState: "BEHIND", At: now,
+			Detail: "deployed aaaa111 is behind main", AlertStatus: monitor.AlertFailed,
+		}},
+	}}).Routes()
+	rec := get(t, srv, "/api/events")
+	var body struct {
+		Events []monitor.Event `json:"events"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || len(body.Events) != 1 {
+		t.Fatalf("api/events = %s (err %v)", rec.Body.String(), err)
+	}
+	if body.Events[0].AlertStatus != monitor.AlertFailed {
+		t.Fatalf("alert_status = %q, want %q", body.Events[0].AlertStatus, monitor.AlertFailed)
+	}
+}
+
 // TestAPITargetsOverallStatus pins the computed overall_status: the
 // worst component wins, so a healthy service with a stale backup
 // reports STALE, not UP.
