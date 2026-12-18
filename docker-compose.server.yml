@@ -1,0 +1,16 @@
+# Server override for vps-1 (Hetzner) — watchpost as a tenant on
+# 127.0.0.1:8089, behind Caddy at watchpost.eveningstack.com.
+# Secrets: DB_PASSWORD + TARGETS live in /srv/watchpost/.env
+# (DB_PASSWORD is compose interpolation only — the base file feeds
+# it to both the db container and the app DSN; TARGETS is read by
+# compose interpolation into the app). NTFY_TOPIC lives in
+# /srv/watchpost/env (the app's env_file in the base file).
+# Neither file is committed.
+services:
+  db:
+    ports: !override []
+
+  app:
+    environment:
+      PORT: "8089"
+    ports: !override ["127.0.0.1:8089:8089"]
