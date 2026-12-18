@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: watchpost
+          POSTGRES_PASSWORD: watchpost
+          POSTGRES_DB: watchpost
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U watchpost"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      WATCHPOST_TEST_DATABASE_URL: postgres://watchpost:watchpost@localhost:5432/watchpost?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - run: go vet ./...
+      - run: go test ./...

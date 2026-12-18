@@ -1,0 +1,34 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: watchpost
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-watchpost}
+      POSTGRES_DB: watchpost
+    ports:
+      - "5439:5432"
+    volumes:
+      - watchpost-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U watchpost -d watchpost"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
+  app:
+    build: .
+    env_file:
+      - path: ./env
+        required: false
+    environment:
+      DATABASE_URL: postgres://watchpost:${DB_PASSWORD:-watchpost}@db:5432/watchpost?sslmode=disable
+      PORT: "8090"
+      TARGETS: ${TARGETS:-}
+    ports:
+      - "8090:8090"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  watchpost-db:
