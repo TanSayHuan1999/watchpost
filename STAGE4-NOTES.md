@@ -1,5 +1,40 @@
 # Stage 4 notes — deploy prep (deploy pending DNS)
 
+## DEPLOY OUTCOME — 2026-12-18 ~21:31 SGT: LIVE
+
+Executed from Say Huan's Mac over SSH per DEPLOY.md (surgical, no
+rebuild). DNS had moved to Cloudflare earlier that evening and the
+watchpost A record was added there (the Porkbun step below is
+superseded — DNS no longer lives at Porkbun).
+
+- Step 1 clone: OK — repo cloned to /srv/watchpost.
+- Step 2 env: OK — .env (random DB_PASSWORD + production TARGETS,
+  chmod 600) and env (random NTFY_TOPIC, chmod 600) created on the
+  box. Topic value recorded only in /srv/watchpost/env and in the
+  deploy report to Say Huan — not in this file.
+- Step 3 compose up: OK — image built, db healthy, app up on
+  127.0.0.1:8089 only. On-box `curl localhost:8089/healthz` →
+  {"ok":true}; `/api/targets` lists all 8 tenants.
+- Step 4 Caddy: OK — watchpost block appended, `caddy validate`
+  passed, reload done.
+- Step 5 external: OK — the runbook's first box-side curl to the
+  public name hung during first-hit certificate issuance and was
+  interrupted; a re-run with a timeout returned {"ok":true} and
+  the targets payload, and `docker ps` shows watchpost-app-1 Up
+  (127.0.0.1:8089) and watchpost-db-1 Up (healthy).
+
+Live verification (2026-12-18 13:33 UTC):
+- https://watchpost.eveningstack.com/healthz → {"ok":true}
+  (certificate issued).
+- Dashboard https://watchpost.eveningstack.com/ lists all 8
+  tenants, every one UP, uptime 100%, cert readings 74–86 days.
+- Spot checks untouched: https://settle.eveningstack.com/healthz
+  → {"ok":true} (fresh fetch); atlas checked live by watchpost
+  itself at 13:33:02 UTC → UP, HTTP 200, and its public
+  /health/ready returned {"status":"Healthy"}.
+
+## Original prep notes (pre-deploy)
+
 Prep done 2026-12-18. **Deploy itself NOT done**: the Porkbun A
 record for `watchpost` comes first (Say Huan's step, ~2 minutes),
 then the DEPLOY.md runbook executes from the Mac. Nothing in this

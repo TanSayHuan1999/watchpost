@@ -65,13 +65,17 @@ the reader sees *which* thing is wrong.
 
 ## Status
 
-Stages 1–3 of 5 are built: checker core, state machine, event log,
-dashboard and JSON API; TLS certificate expiry and backup-freshness
-checks; deployed-version vs GitHub main and ntfy push alerts.
-Planned, **not yet built**:
+**Live** at https://watchpost.eveningstack.com since 18 Dec 2026,
+watching the 8 production services on the same box (health every
+minute, certificate expiry hourly).
 
-- Stage 4: deploy to the VPS and watch the real fleet
-- Stage 5: usage guide + demo video
+Stages 1–4 of 5 are built and deployed: checker core, state machine,
+event log, dashboard and JSON API; TLS certificate expiry and
+backup-freshness checks; deployed-version vs GitHub main and ntfy
+push alerts; VPS deployment watching the real fleet.
+
+Stage 5: the usage guide is [docs/USAGE.md](docs/USAGE.md). A demo
+video is the only remaining piece.
 
 ## Run it locally
 
