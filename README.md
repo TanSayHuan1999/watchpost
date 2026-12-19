@@ -2,9 +2,9 @@
 
 **The failures that hurt are silent. watchpost makes them loud.**
 
-**What this solves, in plain words:** services rarely crash loudly — they break quietly. A backup that never runs, a site wiped by a server rebuild, a certificate that expires at 3am. Nobody notices for days. watchpost checks his live services every minute and shouts the moment one of them silently stops being fine.
-
-**What it proves:** the failures it catches are ones that actually happened to his own projects — it is built from real incidents, not a tutorial.
+Services rarely crash loudly — they break quietly: a backup that never runs, a site wiped by a server rebuild, a certificate expiring at 3am.
+Built from failures that actually happened to my own projects, not a tutorial.
+Live now watching 8 services, checking each every 60 seconds — a real outage is flagged and pushed to my phone within about 2 minutes.
 
 The two incidents behind it:
 
